@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nova Lance</title>
+<meta name="claude:search" content="A retro pixel-art side-scrolling space shooter (shmup) in the style of 8-bit and 16-bit arcade classics like Gradius. Fly a small fighter with the mouse or WASD, shoot alien waves, collect spread and laser upgrades, use screen-clearing bombs and beat the boss of a single three-minute level.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:#0d2b30;color:#e9f2ec;font:15px/1.4 ui-monospace,Menlo,Consolas,monospace;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:28px;padding:14px;overflow-x:clip}
+main{width:min(100%,calc((100dvh - 140px)*1.6667));min-width:min(100%,300px);background:#04090c;padding:10px;
+  border:4px solid #e8413c;box-shadow:0 0 0 4px #04090c,0 10px 0 4px #071a1e}
+canvas{display:block;width:100%;aspect-ratio:320/192;image-rendering:pixelated;cursor:none;touch-action:none;outline:0}
+canvas.menu{cursor:pointer}
+footer{display:flex;flex-wrap:wrap;gap:8px 22px;align-items:center;justify-content:center;max-width:100%}
+kbd{font:inherit;font-weight:700;color:#04090c;background:#ffd84a;padding:1px 6px;box-shadow:0 2px 0 #a8741c}
+button{font:inherit;font-weight:700;color:#fff;background:#a82432;border:0;box-shadow:0 3px 0 #5a1424;padding:8px 14px;min-height:44px;cursor:pointer}
+button:focus-visible{outline:3px solid #ffd84a;outline-offset:2px}
+#bomb{display:none}
+@media(pointer:coarse){#bomb{display:block;padding:8px 40px}.keys{display:none}}
+</style>
+</head>
+<body>
+<main><canvas id="c" width="320" height="192" tabindex="0" class="menu" aria-label="Nova Lance game screen"></canvas></main>
+<footer>
+  <span class="keys">Move <kbd>WASD</kbd> or mouse</span>
+  <span class="keys">Fire <kbd>Space</kbd> or left click (hold)</span>
+  <span class="keys">Bomb <kbd>B</kbd> or right click</span>
+  <span class="keys">Pause <kbd>P</kbd></span>
+  <button id="bomb">Bomb</button>
+  <button id="mute" aria-pressed="false">Sound: on</button>
+</footer>
+<script>
+{
+'use strict';
+// ---------------------------------------------------------------- setup
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const W = 320, H = 192, TOP = 12;          // the top 12px are the HUD bar
+const SCROLL = 36;                         // level scroll speed, px per second
+const BOSS_AT = 134;                       // seconds into the level
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const PAL = {
+  k:'#0a171c', w:'#f6f6e8', g:'#b3c5ca', d:'#6a8490', D:'#364b57', c:'#6ff0ee', b:'#2788bd',
+  r:'#e8413c', R:'#8f1f35', o:'#ff8a3c', y:'#ffd84a', p:'#ff5fa2', P:'#a02c6e', e:'#5fcf7f', E:'#23704f'
+};
+const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+// ---------------------------------------------------------------- sprites
+// Rows of palette letters. mirror: 'odd' reflects around the last row, 'even' repeats it.
+function sprite(rows, mirror) {
+  rows = rows.trim().split('\n').map(r => r.trim());
+  if (mirror) rows = rows.concat((mirror === 'odd' ? rows.slice(0, -1) : rows.slice()).reverse());
+  const c = canvas(Math.max(...rows.map(r => r.length)), rows.length), x = c.getContext('2d');
+  rows.forEach((r, j) => [...r].forEach((ch, i) => { if (PAL[ch]) { x.fillStyle = PAL[ch]; x.fillRect(i, j, 1, 1); } }));
+  return withFlash(c);
+}
+function withFlash(c) {                    // white silhouette, shown when hit
+  const f = canvas(c.width, c.height), x = f.getContext('2d');
+  x.drawImage(c, 0, 0); x.globalCompositeOperation = 'source-in';
+  x.fillStyle = '#fff'; x.fillRect(0, 0, f.width, f.height);
+  c.flash = f; return c;
+}
+function flipY(s) {
+  const c = canvas(s.width, s.height), x = c.getContext('2d');
+  x.translate(0, s.height); x.scale(1, -1); x.drawImage(s, 0, 0);
+  return withFlash(c);
+}
+
+const SPR = {
+  ship: sprite(`
+    ..ww....................
+    ..gww...................
+    ..dgww..................
+    ...dggw.................
+    rr.dggggwwwwww..........
+    drrdgggggggccccww.......
+    ddddggggggcwcbbbcwwwggg.
+    drrddgggggggbbbbggggdddd
+    rr.dddddddggggggdddd....
+    ....dDDDDDDDdddd........
+    ...dDDdd................
+    ..dDDd..................
+    ..rr....................`),
+  life: sprite(`
+    w........
+    gww......
+    rgggcww..
+    dgggggggg
+    ddD......
+    d........`),
+  bombIcon: sprite(`
+    ....yo.
+    ...d...
+    .kddd..
+    ddwddd.
+    dwdddD.
+    ddddDD.
+    .dDDD..`),
+  drone: sprite(`
+    ....rrrr....
+    ..rroooorr..
+    .rooyyooorR.
+    .royywyoorR.
+    rrDDDDDDDDRR
+    rDkcckkcckDR`, 'even'),
+  drone2: sprite(`
+    ....rrrr....
+    ..rroooorr..
+    .rooyyooorR.
+    .royywyoorR.
+    rrDDDDDDDDRR
+    rDkkcckkcckR`, 'even'),
+  dart: sprite(`
+    ...........pppp.
+    ........ppppPP..
+    .....ppppppPP...
+    ..wwppyyppPPdd..
+    wwwppywwyppPPddd`, 'odd'),
+  gunner: sprite(`
+    .......eeeeee.......
+    .....eewweeeeEE.....
+    ....eewweeeeeeEE....
+    ...eeeeeeeeeeeEEE...
+    ..kkkkkeeeeeeeEEEdd.
+    .krrrrrkeeeeeEEEdddd
+    krryyyrrkeeeeEEEddDD
+    kryywwyrkeeeEEEEdDDD
+    krywkkwrkeeeEEEEdDDo`, 'odd'),
+  turret: sprite(`
+    .....dddddd.....
+    ...ddggggggdd...
+    ..dgggwwggggdD..
+    .dggggggggggdDD.
+    .dgrrggrrggrrDD.
+    ddddddddddddddDD
+    DDDDDDDDDDDDDDDD`),
+  shot: sprite(`
+    ..yywww
+    ooyywww
+    ..yywww`),
+  laser: sprite(`
+    ..bbccccccccc.
+    bbccwwwwwwwwww
+    ..bbccccccccc.`),
+  ebul: sprite(`
+    .ppp.
+    pwwwp
+    pwwwp
+    pwwwp
+    .ppp.`),
+  ebul2: sprite(`
+    .ooo.
+    oyyyo
+    oywyo
+    oyyyo
+    .ooo.`)
+};
+SPR.turretUp = flipY(SPR.turret);
+SPR.boss = makeBoss();
+
+// The boss is drawn from filled spans, then mirrored top to bottom.
+function makeBoss() {
+  const w = 88, h = 80, c = canvas(w, h), x = c.getContext('2d');
+  const R = (col, a, b, ww, hh) => { x.fillStyle = PAL[col]; x.fillRect(a, b, ww, hh); };
+  for (let y = 0; y < 40; y++) {
+    if (y >= 6 && y < 20) {                          // forward prong
+      const l = y < 13 ? 26 - (y - 6) * 4 : (y - 13) * 2;
+      R(y < 8 ? 'w' : y < 11 ? 'g' : y < 16 ? 'd' : 'D', l, y, 76 - l, 1);
+    }
+    if (y >= 20) {                                   // main hull
+      const l = Math.max(30, 44 - (y - 20));
+      R(y < 22 ? 'g' : y < 32 ? 'd' : 'D', l, y, 84 - l, 1);
+    }
+    if (y < 14 && y > 0) R(y < 4 ? 'o' : 'r', 58 + (13 - y), y, 20 - (y < 7 ? 7 - y : 0), 1); // fin
+  }
+  R('R', 64, 13, 16, 3);
+  R('r', 28, 12, 22, 2); R('y', 30, 12, 3, 2); R('y', 36, 12, 3, 2);
+  R('k', 2, 13, 8, 2); R('o', 0, 13, 3, 2);          // prong gun
+  R('k', 50, 20, 1, 20); R('k', 66, 20, 1, 20); R('k', 50, 27, 34, 1);
+  R('c', 54, 23, 3, 2); R('c', 59, 23, 3, 2); R('g', 69, 30, 11, 1); R('g', 69, 33, 11, 1); R('g', 69, 36, 11, 1);
+  R('R', 40, 28, 7, 12); R('r', 40, 28, 7, 2);
+  R('k', 84, 24, 3, 9); R('k', 84, 36, 3, 4);
+  R('g', 28, 25, 16, 1); R('d', 26, 26, 18, 3); R('k', 27, 29, 13, 11);                            // core housing
+  const half = canvas(w, 40); half.getContext('2d').drawImage(c, 0, 0);
+  x.save(); x.translate(0, h); x.scale(1, -1); x.drawImage(half, 0, 0); x.restore();
+  return withFlash(c);
+}
+
+// ---------------------------------------------------------------- 5x7 pixel font, ASCII 32-90, one hex byte per column
+const FONT = '000000000000005f000000070007 00147f147f14242a7f2a12231308646236495620500008070300001c2241000041221c002a1c7f1c2a08083e080800807030000808080808000060600020100804023e5149453e00427f400072494949462141494d331814127f1027454545393c4a49493141211109073649494936464949291e0000140000004034000000081422411414141414004122140802015909063e415d594e7c1211127c7f494949363e414141227f4141413e7f494949417f090909013e414151737f0808087f00417f41002040413f017f081422417f404040407f021c027f7f0408107f3e4141413e7f090909063e4151215e7f09192946264949493203017f01033f4040403f1f2040201f3f4038403f63140814630304780403615 9494d43'.replace(/ /g, '');
+function text(s, x, y, col = PAL.w, size = 1, align = 0) {
+  s = String(s).toUpperCase();
+  x = Math.round(x - align * (s.length * 6 - 1) * size); y = Math.round(y);
+  g.fillStyle = col;
+  for (const ch of s) {
+    const o = (ch.charCodeAt(0) - 32) * 10;
+    for (let i = 0; i < 5; i++) {
+      const bits = parseInt(FONT.substr(o + i * 2, 2), 16);
+      for (let j = 0; j < 8; j++) if (bits >> j & 1) g.fillRect(x + i * size, y + j * size, size, size);
+    }
+    x += 6 * size;
+  }
+}
+const shadowText = (s, x, y, col, size, align) => { text(s, x + size, y + size, PAL.k, size, align); text(s, x, y, col, size, align); };
+
+// ---------------------------------------------------------------- scenery
+const stars = Array.from({ length: 90 }, (_, i) => ({ x: rnd(0, W), y: rnd(TOP, H), z: i % 3 }));
+const planet = (() => {                              // dithered gas giant
+  const r = 46, c = canvas(r * 2, r * 2), x = c.getContext('2d');
+  const cols = ['#17262d', '#4a2430', '#7a3036', '#a8463c', '#cf6b48'];
+  const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  for (let j = 0; j < r * 2; j++) for (let i = 0; i < r * 2; i++) {
+    const dx = (i - r) / r, dy = (j - r) / r, q = dx * dx + dy * dy;
+    if (q > 1) continue;
+    let l = (-dx * .6 - dy * .5 + Math.sqrt(1 - q) * .62) * 3.6 + Math.sin(dy * 13 + dx * 1.5) * .45 + .3;
+    l = clamp(Math.floor(l + bayer[(j % 4) * 4 + i % 4] / 16), 0, 4);
+    x.fillStyle = cols[l]; x.fillRect(i, j, 1, 1);
+  }
+  return c;
+})();
+
+// Terrain is a height per 4px column. A column "enters" the right edge at time (worldX - W) / SCROLL.
+const TURRETS = [[46,0],[52,0],[58,0],[65,0],[71,0],[79,1],[84,0],[89,1],[95,0],[101,1],[107,0],[112,0]];
+const COLS = Math.ceil((BOSS_AT * SCROLL + W) / 4);
+const floorH = new Int16Array(COLS), ceilH = new Int16Array(COLS);
+{
+  const env = (t, a, b) => clamp(Math.min((t - a) / 4, (b - t) / 4), 0, 1);
+  const wave = (t, s) => Math.sin(t * 1.1 + s) * 8 + Math.sin(t * 2.7 + s * 2) * 5 + Math.sin(t * .43 + s) * 6;
+  for (let c = 0; c < COLS; c++) {
+    const t = (c * 4 - W) / SCROLL;
+    floorH[c] = Math.round(env(t, 41, 119) * (22 + wave(t, 1)) / 4) * 4;
+    ceilH[c] = Math.round(env(t, 73, 109) * (20 + wave(t, 4)) / 4) * 4;
+  }
+  for (const [t, up] of TURRETS) {                   // level ground under each turret
+    const c = Math.round((t * SCROLL + W) / 4), a = up ? ceilH : floorH;
+    a.fill(Math.max(8, a[c]), c - 1, c + 5);
+  }
+}
+const terrain = (() => {
+  const c = canvas(COLS * 4, H), x = c.getContext('2d');
+  const hash = (a, b) => ((a * 73856093 ^ b * 19349663) >>> 0) % 97;
+  for (let i = 0; i < COLS; i++) for (const up of [0, 1]) {
+    const h = up ? ceilH[i] : floorH[i]; if (!h) continue;
+    for (let d = 0; d < h; d += 2) for (let k = 0; k < 4; k += 2) {
+      const n = hash(i * 2 + k / 2, d + up * 500);
+      x.fillStyle = d < 2 ? '#8fe0b4' : d < 4 ? '#3fa585' : n < 9 ? '#2f7d70' : n < 24 ? '#10363d' : d < 14 ? '#1f5a5a' : '#184650';
+      x.fillRect(i * 4 + k, up ? TOP + h - 2 - d : H - h + d, 2, 2);
+    }
+  }
+  return c;
+})();
+const floorY = x => H - (floorH[clamp((G.scroll + x) >> 2, 0, COLS - 1)] || 0);
+const ceilY = x => TOP + (ceilH[clamp((G.scroll + x) >> 2, 0, COLS - 1)] || 0);
+
+function drawBackground() {
+  g.fillStyle = '#07151b'; g.fillRect(0, 0, W, H);
+  const t = G.t;
+  for (const s of stars) {
+    g.fillStyle = ['#34545c', '#7fa3a5', '#f6f6e8'][s.z];
+    g.fillRect(s.x | 0, s.y | 0, s.z === 2 ? 2 : 1, 1);
+  }
+  if (G.mode === 'title') g.drawImage(planet, 252, 112); else g.drawImage(planet, Math.round(235 - t * 1.3), 34);
+  const rise = clamp(Math.min((t - 40) / 8, (126 - t) / 8), 0, 1);  // far ridge
+  if (rise > 0) for (let i = 0; i < W; i += 2) {
+    const a = (i + Math.floor(G.scroll * .4 / 2) * 2) * .02;
+    const h = Math.round((46 + Math.sin(a) * 12 + Math.sin(a * 2.7) * 7 + Math.sin(a * 7.1) * 3) * rise / 2) * 2;
+    g.fillStyle = '#0d2a31'; g.fillRect(i, H - h, 2, h);
+    g.fillStyle = '#17434a'; g.fillRect(i, H - h, 2, 2);
+  }
+  const sx = Math.floor(G.scroll);
+  if (sx < COLS * 4) g.drawImage(terrain, sx, 0, W, H, 0, 0, W, H);
+}
+
+// ---------------------------------------------------------------- sound (all synthesised)
+let AC = null, out = null, noiseBuf = null, muted = false;
+function audioOn() {
+  try {
+    if (!AC) {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      out = AC.createGain(); out.gain.value = muted ? 0 : .5; out.connect(AC.createDynamicsCompressor()).connect(AC.destination);  // limiter
+      noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    if (AC.state === 'suspended') AC.resume().catch(() => {});
+  } catch (e) { AC = null; }
+}
+function voice(node, vol, at, dur) {
+  const a = AC.createGain();
+  a.gain.setValueAtTime(vol, at); a.gain.exponentialRampToValueAtTime(.0008, at + dur);
+  node.connect(a); a.connect(out); node.start(at); node.stop(at + dur + .02);
+}
+function tone(type, f0, f1, dur, vol, delay = 0, at) {
+  if (!AC) return;
+  at = at ?? AC.currentTime + delay;
+  const o = AC.createOscillator(); o.type = type;
+  o.frequency.setValueAtTime(f0, at);
+  if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, at + dur);
+  voice(o, vol, at, dur);
+}
+function noise(dur, vol, freq, delay = 0, at, type = 'lowpass') {
+  if (!AC) return;
+  at = at ?? AC.currentTime + delay;
+  const s = AC.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+  const f = AC.createBiquadFilter(); f.type = type;
+  f.frequency.setValueAtTime(freq, at);
+  if (type === 'lowpass') f.frequency.exponentialRampToValueAtTime(Math.max(60, freq / 8), at + dur);
+  s.connect(f);
+  const a = AC.createGain();
+  a.gain.setValueAtTime(vol, at); a.gain.exponentialRampToValueAtTime(.0008, at + dur);
+  f.connect(a); a.connect(out); s.start(at); s.stop(at + dur + .02);
+}
+const SFX = {
+  shoot: () => tone('square', 880, 260, .08, .07),
+  laser: () => tone('sawtooth', 1500, 320, .11, .07),
+  hit: () => tone('square', 220, 160, .04, .09),
+  tink: () => tone('square', 1900, 1700, .03, .04),
+  boom: () => { noise(.28, .32, 2400); tone('square', 190, 45, .2, .13); },
+  bigBoom: () => { noise(.9, .5, 1800); tone('sawtooth', 130, 28, .8, .25); },
+  enemyShot: () => tone('triangle', 520, 300, .1, .12),
+  power: () => [523, 659, 784, 1047].forEach((f, i) => tone('square', f, f, .11, .12, i * .06)),
+  bomb: () => { noise(1.3, .6, 5000); tone('sawtooth', 420, 26, 1.1, .3); },
+  die: () => { noise(.7, .45, 3000); tone('square', 640, 40, .7, .2); },
+  warn: () => { tone('square', 440, 440, .22, .13); tone('square', 330, 330, .22, .13, .26); },
+  start: () => [392, 523, 784].forEach((f, i) => tone('square', f, f, .12, .13, i * .08)),
+  win: () => [523, 523, 523, 698, 880, 784, 880, 1047].forEach((f, i) => tone('square', f, f, i === 7 ? .7 : .15, .15, i * .14)),
+  lose: () => [440, 392, 349, 262].forEach((f, i) => tone('triangle', f, f, i === 3 ? .8 : .25, .3, i * .24))
+};
+// Music: a 64-step loop, notes in semitones from A. Null rests.
+const BASS = [0, -4, 3, -2], BOSS_BASS = [0, 1, 0, -2];
+const _ = null;
+const LEAD = [12,_,_,15,_,_,19,_, 17,_,15,_,14,_,12,_,  8,_,_,12,_,_,15,_, 17,_,15,_,12,_,_,_,
+              15,_,_,19,_,_,22,_, 20,_,19,_,15,_,14,_, 14,_,_,10,_,_,14,_, 17,_,14,_,10,_,11,_];
+let step16 = 0, nextNote = 0;
+function music() {
+  if (!AC || AC.state !== 'running') return;
+  const boss = G.mode === 'boss', len = boss ? .098 : .112, f = n => 220 * 2 ** (n / 12);
+  if (nextNote < AC.currentTime) nextNote = AC.currentTime + .03;
+  while (nextNote < AC.currentTime + .14) {
+    const s = step16 % 64, bar = s >> 4, root = (boss ? BOSS_BASS : BASS)[bar], at = nextNote;
+    if (s % 2 === 0) { const b = f(root - 24 + (s % 8 === 6 ? 12 : 0)); tone('triangle', b, b, .17, .3, 0, at); }
+    if (boss) { if (s % 4 !== 3) { const a = f(root + [0, 7, 12, 0][s % 4]); tone('square', a, a, .08, .045, 0, at); } }
+    else if (LEAD[s] !== _) { const a = f(LEAD[s]); tone('square', a, a, .2, .055, 0, at); }
+    if (s % 8 === 0) tone('sine', 150, 45, .11, .4, 0, at);
+    if (s % 8 === 4) noise(.09, .12, 1800, 0, at, 'highpass');
+    if (s % 2 === 0) noise(.025, .045, 7000, 0, at, 'highpass');
+    step16++; nextNote += len;
+  }
+}
+
+// ---------------------------------------------------------------- input
+const keys = {}, mouse = { x: 80, y: 100, on: false, fire: false, touch: false };
+let bombPressed = false;
+function point(e) {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) / r.width * W + (mouse.touch ? 26 : 0);
+  mouse.y = (e.clientY - r.top) / r.height * H;
+  mouse.on = true;
+}
+const MOVE = { KeyW:'u', ArrowUp:'u', KeyS:'d', ArrowDown:'d', KeyA:'l', ArrowLeft:'l', KeyD:'r', ArrowRight:'r', Space:'f' };
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.tagName === 'BUTTON' && (e.code === 'Space' || e.code === 'Enter')) return;
+  const m = MOVE[e.code];
+  if (m) { e.preventDefault(); keys[m] = true; if (m !== 'f') mouse.on = false; }
+  if (e.repeat) return;
+  if (e.code === 'KeyB' || e.code === 'KeyE') bombPressed = true;
+  if (e.code === 'KeyM') toggleMute();
+  if (e.code === 'KeyP' || e.code === 'Escape') { if (G.playing) paused = !paused; }
+  else if (e.code === 'Space' || e.code === 'Enter') press();
+});
+addEventListener('keyup', e => { const m = MOVE[e.code]; if (m) keys[m] = false; });
+// Mouse events rather than pointer events: a right click while the left button is held sends no pointerdown.
+addEventListener('mousemove', e => { if (!mouse.touch) point(e); });
+cv.addEventListener('mousedown', e => {
+  e.preventDefault(); cv.focus(); mouse.touch = false; point(e);
+  if (e.button === 2) { if (!paused) bombPressed = true; }
+  else if (e.button === 0) { press(); mouse.fire = true; }
+});
+addEventListener('mouseup', e => { if (e.button === 0) mouse.fire = false; });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+const onTouch = e => { e.preventDefault(); mouse.touch = true; point(e.targetTouches[0]); };
+cv.addEventListener('touchstart', e => { onTouch(e); press(); mouse.fire = true; }, { passive: false });
+cv.addEventListener('touchmove', onTouch, { passive: false });
+for (const n of ['touchend', 'touchcancel']) cv.addEventListener(n, e => { e.preventDefault(); if (!e.targetTouches.length) mouse.fire = mouse.on = false; }, { passive: false });
+const letGo = () => { for (const k in keys) keys[k] = false; mouse.fire = false; if (G.playing) paused = true; };
+addEventListener('blur', letGo);
+document.addEventListener('visibilitychange', () => { if (document.hidden) letGo(); });
+const muteBtn = document.getElementById('mute');
+function toggleMute() {
+  muted = !muted; if (out) out.gain.value = muted ? 0 : .5;
+  muteBtn.textContent = 'Sound: ' + (muted ? 'off' : 'on'); muteBtn.setAttribute('aria-pressed', muted);
+}
+muteBtn.onclick = () => { toggleMute(); cv.focus(); };
+document.getElementById('bomb').onclick = () => { bombPressed = true; };
+
+// Start, restart or resume. Returns true if the press was used up by a menu.
+function press() {
+  audioOn();
+  if (paused) { paused = false; return true; }
+  if (G.playing) return false;
+  if (G.mode === 'title' || G.modeT > 1) { newGame(); SFX.start(); }
+  return true;
+}
+
+// ---------------------------------------------------------------- game state
+let G, paused = false, best = 0;
+try { best = +localStorage.getItem('novalance.best') || 0; } catch (e) {}
+function blank(mode) {
+  return { mode, modeT: 0, playing: false, t: 0, time: 0, scroll: 0, score: 0, lives: 3, bombs: 2, spread: false, laser: false, order: [],
+    p: { x: 50, y: 100, tilt: 0, cool: 0, inv: 2, dead: 0 }, shots: [], foes: [], ebul: [], drops: [], fx: [], bits: [], pops: [],
+    wave: 0, queue: [], dry: 0, shake: 0, flash: 0, ring: 0, boss: null, newBest: false };
+}
+G = blank('title');
+function newGame() { G = blank('level'); G.playing = true; step16 = 0; bombPressed = false; }
+function setMode(m) { G.mode = m; G.modeT = 0; }
+
+// ---------------------------------------------------------------- level script: [second, what, ...args]
+const LEVEL = [
+  [3, 'drones', 5, 60, 18], [8, 'drones', 5, 140, 18], [13, 'darts', 3], [18, 'drones', 6, 100, 42],
+  [23, 'gunner', 65], [27, 'gunner', 135], [31, 'drones', 4, 50, 14], [32, 'drones', 4, 150, 14],
+  [37, 'darts', 4], [41, 'gunner', 90],
+  [48, 'drones', 5, 70, 20], [55, 'darts', 3], [60, 'gunner', 60], [62, 'drones', 5, 100, 24],
+  [68, 'gunner', 110], [73, 'drones', 6, 90, 20], [80, 'darts', 3], [86, 'drones', 5, 100, 22],
+  [92, 'gunner', 95], [98, 'darts', 4], [104, 'drones', 6, 100, 20], [110, 'gunner', 80],
+  [114, 'gunner', 115], [118, 'drones', 5, 60, 20], [120, 'drones', 5, 130, 20], [124, 'darts', 5]
+];
+const TYPES = {
+  drone:  { hp: 1, w: 12, h: 12, score: 100 },
+  dart:   { hp: 1, w: 16, h: 9,  score: 150 },
+  gunner: { hp: 5, w: 20, h: 17, score: 400 },
+  turret: { hp: 3, w: 16, h: 9,  score: 250 }
+};
+function spawn(type, o) {
+  G.foes.push({ type, ...TYPES[type], x: W + 14, y: 100, age: 0, cool: rnd(.8, 1.8), hurt: 0, ...o });
+}
+function runLevel() {
+  while (G.wave < LEVEL.length && LEVEL[G.wave][0] <= G.t) {
+    const [t, what, a, b, c] = LEVEL[G.wave++];
+    if (what === 'drones') for (let i = 0; i < a; i++) G.queue.push([t + i * .3, 'drone', { y0: b, amp: c }]);
+    if (what === 'darts') for (let i = 0; i < a; i++) G.queue.push([t + i * .8, 'dart', {}]);
+    if (what === 'gunner') G.queue.push([t, 'gunner', { y: a, y0: a, stop: rnd(205, 260) }]);
+  }
+  G.queue = G.queue.filter(([t, type, o]) => {
+    if (t > G.t) return true;
+    if (type === 'dart') o.y = clamp(G.p.y + rnd(-30, 30), ceilY(W - 1) + 14, floorY(W - 1) - 14);
+    spawn(type, o); return false;
+  });
+  for (const T of TURRETS) if (T[0] <= G.t && T[0] > G.t - 1 / 60) {
+    const wx = Math.round((T[0] * SCROLL + W) / 4) * 4 + 8, c = wx >> 2;
+    spawn('turret', { wx, up: T[1], x: wx - G.scroll, y: T[1] ? TOP + ceilH[c] + 4 : H - floorH[c] - 4 });
+  }
+}
+
+// ---------------------------------------------------------------- helpers
+const near = (a, b, w, h) => Math.abs(a.x - b.x) < w && Math.abs(a.y - b.y) < h;
+function boom(x, y, size = 1) {
+  G.fx.push({ x, y, t: 0, r: 9 * size, life: .28 + size * .08 });
+  for (let i = 0; i < 7 * size; i++) {
+    const a = rnd(0, 6.28), v = rnd(.4, 1.8) * Math.sqrt(size);
+    G.bits.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: rnd(.2, .6), c: ['#fff', PAL.y, PAL.o, PAL.r][i % 4] });
+  }
+}
+function pop(s, x, y, c = PAL.w) { G.pops.push({ s, x, y, c, t: 1 }); }
+function fireAt(x, y, speed, off = 0) {
+  const a = Math.atan2(G.p.y - y, G.p.x - x) + off;
+  G.ebul.push({ x, y, vx: Math.cos(a) * speed, vy: Math.sin(a) * speed });
+}
+function killFoe(f, quiet) {
+  f.gone = true; G.score += f.score;
+  boom(f.x, f.y, f.type === 'gunner' ? 1.8 : 1); if (!quiet) SFX.boom();
+  // Any kill may drop a missing upgrade; a long dry spell guarantees one.
+  const missing = ['spread', 'laser'].filter(k => !G[k] && !G.drops.some(d => d.kind === k));
+  if (!missing.length || f.x > W - 10) return;
+  if (Math.random() < .09 || ++G.dry >= 12) {
+    G.dry = 0;
+    G.drops.push({ x: f.x, y: clamp(f.y, TOP + 20, H - 20), kind: missing[Math.random() * missing.length | 0], t: 0 });
+  }
+}
+function useBomb() {
+  if (!G.bombs || G.p.dead) return;
+  G.bombs--; SFX.bomb(); G.flash = 1; G.ring = 1; G.shake = .6;
+  G.p.inv = Math.max(G.p.inv, 1.2); G.ebul = [];
+  for (const f of G.foes) killFoe(f, true);
+  if (G.boss && !G.boss.dying && G.boss.x < 262) hurtBoss(35);
+}
+function hitPlayer() {
+  const p = G.p; if (p.inv > 0 || p.dead) return;
+  SFX.die(); boom(p.x, p.y, 2.5); G.shake = .5; G.ebul = [];
+  G.lives--; p.dead = 1.3;
+  const lost = G.order.pop(); if (lost) G[lost] = false;   // lose only the newest upgrade
+}
+function saveBest() {
+  if (G.score <= best) return;
+  best = G.score; G.newBest = true;
+  try { localStorage.setItem('novalance.best', best); } catch (e) {}
+}
+
+// ---------------------------------------------------------------- update, 60 steps a second
+const DT = 1 / 60;
+function step() {
+  G.modeT += DT;
+  for (const s of stars) { s.x -= [.12, .35, .8][s.z] * (G.mode === 'win' ? 3 : 1); if (s.x < -2) { s.x = W; s.y = rnd(TOP, H); } }
+  G.shake = Math.max(0, G.shake - DT); G.flash = Math.max(0, G.flash - DT * 2.2); G.ring = Math.max(0, G.ring - DT * 1.4);
+  for (const b of G.bits) { b.x += b.vx; b.y += b.vy; b.t -= DT; }
+  for (const f of G.fx) f.t += DT;
+  for (const q of G.pops) { q.t -= DT; q.y -= .25; }
+  G.bits = G.bits.filter(b => b.t > 0); G.fx = G.fx.filter(f => f.t < f.life); G.pops = G.pops.filter(q => q.t > 0);
+  if (G.mode === 'win') { G.p.x += clamp(G.modeT * 2, 0, 5); return; }
+  if (!G.playing) return;
+
+  G.t += DT; G.time += DT; G.scroll = G.t * SCROLL;
+  if (G.mode === 'level') runLevel();
+  if (G.mode === 'level' && G.t > BOSS_AT - 4) setMode('warning');
+  if (G.mode === 'warning') {
+    if (G.modeT % 1 < DT && G.modeT < 3.5) SFX.warn();
+    if (G.t > BOSS_AT) { setMode('boss'); step16 = 0; G.boss = { x: W + 50, y: 102, hp: 230, max: 230, age: 0, hurt: 0, a: 2, b: 3.5, dying: 0 }; }
+  }
+  updatePlayer(); if (!G.playing) return;
+  updateShots(); updateFoes(); if (G.boss) updateBoss();
+}
+
+function updatePlayer() {
+  const p = G.p;
+  if (p.dead) {
+    bombPressed = false;
+    if ((p.dead -= DT) > 0) return;
+    p.dead = 0;
+    if (G.lives <= 0) { G.playing = false; setMode('over'); saveBest(); SFX.lose(); return; }
+    p.x = 36; p.y = clamp(100, ceilY(36) + 12, floorY(36) - 12); p.inv = 3; G.bombs = Math.max(G.bombs, 2);
+  }
+  p.inv = Math.max(0, p.inv - DT);
+  let vx = 0, vy = 0;
+  if (mouse.on) {                                    // chase the pointer at a capped speed
+    const dx = mouse.x - p.x, dy = mouse.y - p.y, d = Math.hypot(dx, dy), v = Math.min(d * .3, 3);
+    if (d > .5) { vx = dx / d * v; vy = dy / d * v; }
+  } else {
+    vx = (keys.r ? 1 : 0) - (keys.l ? 1 : 0); vy = (keys.d ? 1 : 0) - (keys.u ? 1 : 0);
+    const k = vx && vy ? 1.6 : 2.2; vx *= k; vy *= k;
+  }
+  p.x = clamp(p.x + vx, 14, W - 16);
+  let lo = TOP, hi = H;                              // terrain blocks the ship but does not hurt it
+  for (const o of [-10, 0, 10]) { lo = Math.max(lo, ceilY(p.x + o)); hi = Math.min(hi, floorY(p.x + o)); }
+  p.y = clamp(p.y + vy, lo + 7, hi - 7);
+  p.tilt = Math.abs(vy) > .5 ? Math.sign(vy) : 0;
+
+  p.cool -= DT;
+  if ((keys.f || mouse.fire) && p.cool <= 0) {
+    p.cool = .14;
+    const base = { x: p.x + 12, y: p.y + 1, dmg: G.laser ? 2 : 1, laser: G.laser, hits: new Set() };
+    for (const a of G.spread ? [0, -.2, .2] : [0])
+      G.shots.push({ ...base, hits: new Set(), vx: Math.cos(a) * 6, vy: Math.sin(a) * 6 });
+    G.laser ? SFX.laser() : SFX.shoot();
+  }
+  if (bombPressed) { bombPressed = false; useBomb(); }
+
+  for (const d of G.drops) {
+    d.t += DT; d.x -= .45; d.y += Math.sin(d.t * 3) * .3;
+    d.y = clamp(d.y, ceilY(d.x) + 9, floorY(d.x) - 9);
+    if (near(d, p, 18, 14)) {
+      d.gone = true; G[d.kind] = true; G.order.push(d.kind); G.score += 500;
+      SFX.power(); pop(d.kind + '!', d.x, d.y - 12, d.kind === 'laser' ? PAL.c : PAL.y);
+    }
+  }
+  G.drops = G.drops.filter(d => !d.gone && d.x > -10);
+}
+
+function updateShots() {
+  for (const s of G.shots) {
+    s.x += s.vx; s.y += s.vy;
+    if (s.x > W + 8 || s.y < TOP || s.y > H) { s.gone = true; continue; }
+    if (s.y > floorY(s.x) || s.y < ceilY(s.x)) { s.gone = true; G.bits.push({ x: s.x, y: s.y, vx: -.5, vy: 0, t: .15, c: '#8fe0b4' }); continue; }
+    for (const f of G.foes) {
+      if (f.gone || s.hits.has(f) || !near(s, f, f.w / 2 + 4, f.h / 2 + 3)) continue;
+      s.hits.add(f); f.hp -= s.dmg; f.hurt = .08;
+      if (f.hp <= 0) killFoe(f); else SFX.hit();
+      if (!s.laser) { s.gone = true; break; }        // laser goes through
+    }
+    const b = G.boss;
+    if (b && !b.dying && !s.gone) {
+      const dx = s.x - b.x, dy = Math.abs(s.y - b.y);
+      if (dy < 12 && dx > -20 && dx < 6) { s.gone = true; hurtBoss(s.dmg); SFX.hit(); G.bits.push({ x: s.x, y: s.y, vx: -1, vy: rnd(-1, 1), t: .2, c: PAL.y }); }
+      else if (bossSolid(dx, dy)) { s.gone = true; SFX.tink(); G.bits.push({ x: s.x, y: s.y, vx: -1, vy: rnd(-1, 1), t: .2, c: PAL.g }); }
+    }
+  }
+  G.shots = G.shots.filter(s => !s.gone);
+  for (const s of G.ebul) {
+    s.x += s.vx; s.y += s.vy;
+    if (s.x < -6 || s.x > W + 6 || s.y < TOP - 4 || s.y > H + 4 || s.y > floorY(s.x) || s.y < ceilY(s.x)) s.gone = true;
+    else if (near(s, G.p, 8, 4)) { if (!G.p.dead && G.p.inv <= 0) { hitPlayer(); break; } }
+  }
+  G.ebul = G.ebul.filter(s => !s.gone);
+}
+
+function updateFoes() {
+  const p = G.p;
+  for (const f of G.foes) {
+    if (f.gone) continue;
+    f.age += DT; f.hurt -= DT; f.cool -= DT;
+    const canFire = f.cool <= 0 && f.x < W - 6 && f.x > p.x + 40 && !p.dead;
+    if (f.type === 'drone') {
+      f.x -= 1.25; f.y = clamp(f.y0 + Math.sin(f.age * 2.6) * f.amp, ceilY(f.x) + 8, floorY(f.x) - 8);
+    } else if (f.type === 'dart') {
+      f.x -= f.age < .7 ? .5 : 2.5;                  // peeks in, then charges
+      f.y = clamp(f.y, ceilY(f.x) + 6, floorY(f.x) - 6);
+    } else if (f.type === 'gunner') {
+      if (f.x > f.stop) f.x -= 1.1; else if (f.age > 8) f.x -= 1.3;
+      f.y = clamp(f.y0 + Math.sin(f.age * 1.3) * 16, ceilY(f.x) + 11, floorY(f.x) - 11);
+      if (canFire) { fireAt(f.x - 10, f.y, 1.25); f.cool = 1.7; SFX.enemyShot(); }
+    } else {
+      f.x = f.wx - G.scroll;
+      if (canFire) { fireAt(f.x, f.y + (f.up ? 5 : -5), 1.1); f.cool = 2.4; SFX.enemyShot(); }
+    }
+    if (f.x < -20) f.gone = true;
+    else if (near(f, p, f.w / 2 + 6, f.h / 2 + 2) && !p.dead && p.inv <= 0) { hitPlayer(); if (f.type !== 'gunner') killFoe(f, true); }
+  }
+  G.foes = G.foes.filter(f => !f.gone);
+}
+
+// Boss hull relative to its centre: two prongs, and the body behind the core.
+const bossSolid = (dx, dy) => dx < 42 && ((dy > 20 && dy < 34 && dx > -38) || (dy <= 20 && dx > -8));
+function hurtBoss(n) {
+  const b = G.boss; b.hp -= n; b.hurt = .06;
+  if (b.hp <= 0) { b.hp = 0; b.dying = 2.8; G.ebul = []; G.foes.forEach(f => killFoe(f, true)); G.score += 10000; }
+}
+function updateBoss() {
+  const b = G.boss, p = G.p; b.age += DT; b.hurt -= DT;
+  if (b.dying) {
+    b.dying -= DT; b.y += .12; p.inv = 1;
+    if (Math.random() < .2) { boom(b.x + rnd(-40, 40), b.y + rnd(-34, 34), rnd(1, 2)); SFX.boom(); G.shake = .15; }
+    if (b.dying <= 0 && p.dead) b.dying = .05;       // wait for a respawn before the victory lap
+    else if (b.dying <= 0) {
+      boom(b.x, b.y, 5); boom(b.x - 20, b.y + 14, 3); boom(b.x + 20, b.y - 14, 3); SFX.bigBoom(); G.flash = .8; G.shake = .8;
+      G.boss = null; G.playing = false; G.drops = []; G.shots = []; G.score += G.lives * 2000 + G.bombs * 1000;
+      saveBest(); setMode('win'); setTimeout(SFX.win, 700);
+    }
+    return;
+  }
+  if (b.x > 258) { b.x -= .6; return; }
+  const rage = b.hp < b.max / 2;
+  b.y = 102 + Math.sin((b.age - 2) * (rage ? .95 : .7)) * 40;
+  if (p.dead) return;
+  if ((b.a -= DT) <= 0) {                            // aimed fan from the core
+    b.a = rage ? 1.9 : 2.1; for (const o of [-.28, 0, .28]) fireAt(b.x - 24, b.y, 1.35, o); SFX.enemyShot();
+  }
+  if ((b.b -= DT) <= 0) {
+    if (rage && (b.n = (b.n || 0) + 1) % 2) {        // slow ring, wide gaps
+      b.b = 2.6; for (let i = 0; i < 9; i++) { const a = Math.PI + (i - 4) * .3; G.ebul.push({ x: b.x - 24, y: b.y, vx: Math.cos(a), vy: Math.sin(a), o: 1 }); }
+    } else {                                         // straight shots from both prongs
+      b.b = rage ? 2.2 : 2.8; for (const s of [-26, 26]) G.ebul.push({ x: b.x - 44, y: b.y + s, vx: -2, vy: 0, o: 1 });
+    }
+    SFX.enemyShot();
+  }
+  if (!p.dead && p.inv <= 0 && bossSolid(p.x + 8 - b.x, Math.abs(p.y - b.y))) hitPlayer();
+}
+
+// ---------------------------------------------------------------- draw
+const put = (s, x, y, hurt) => g.drawImage(hurt ? s.flash : s, Math.round(x - s.width / 2), Math.round(y - s.height / 2));
+function disc(x, y, r, col) {
+  g.fillStyle = col; x |= 0; y |= 0; r = Math.round(r);
+  for (let j = -r; j <= r; j++) { const h = Math.round(Math.sqrt(r * r - j * j)); g.fillRect(x - h, y + j, h * 2, 1); }
+}
+function drawShip(x, y) {
+  const f = Math.floor(performance.now() / 50) % 3;
+  g.fillStyle = PAL.o; g.fillRect(Math.round(x) - 17 - f * 2, Math.round(y), 5 + f * 2, 2);
+  g.fillStyle = PAL.y; g.fillRect(Math.round(x) - 14 - f, Math.round(y), 3 + f, 1);
+  put(SPR.ship, x, y + .5);
+}
+function draw() {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  if (G.shake > 0 && !calm) g.translate(Math.round(rnd(-2, 2)), Math.round(rnd(-2, 2)));
+  drawBackground();
+  if (G.mode === 'title') drawTitle(); else drawField();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  if (G.flash > 0) { g.fillStyle = `rgba(246,246,232,${G.flash * (calm ? .3 : .75)})`; g.fillRect(0, 0, W, H); }
+  if (G.mode !== 'title') drawHud();
+  const cy = 74;
+  if (G.mode === 'level' && G.modeT < 2.6) { shadowText('Stage 1', W / 2, cy, PAL.w, 2, .5); text('Break the blockade', W / 2, cy + 22, PAL.c, 1, .5); }
+  if (G.mode === 'warning' && G.modeT % 1 < .65) {
+    g.fillStyle = PAL.R; g.fillRect(0, cy - 8, W, 40); g.fillStyle = PAL.r; g.fillRect(0, cy - 8, W, 2); g.fillRect(0, cy + 30, W, 2);
+    text('Warning', W / 2, cy, PAL.w, 2, .5); text('Shoot the core', W / 2, cy + 19, PAL.y, 1, .5);
+  }
+  if (G.mode === 'over') panel('Game over', PAL.r, [['Score', G.score], ['Best', best]]);
+  if (G.mode === 'win' && G.modeT > 1.2) {
+    const s = Math.floor(G.time);
+    panel('Stage clear', PAL.y, [['Time', (s / 60 | 0) + ':' + String(s % 60).padStart(2, '0')], ['Ships left', G.lives], ['Score', G.score], ['Best', best]]);
+  }
+  if (paused) { g.fillStyle = 'rgba(4,9,12,.7)'; g.fillRect(0, TOP, W, H); shadowText('Paused', W / 2, cy, PAL.w, 2, .5); text('Click or press P to resume', W / 2, cy + 24, PAL.c, 1, .5); }
+  cv.className = G.playing && !paused ? '' : 'menu';
+}
+function panel(title, col, rows) {
+  const h = 62 + rows.length * 12, y = TOP + (H - TOP - h) / 2 | 0;
+  g.fillStyle = '#04090c'; g.fillRect(70, y, 180, h);
+  g.fillStyle = col; g.fillRect(70, y, 180, 2); g.fillRect(70, y + h - 2, 180, 2);
+  text(title, W / 2, y + 11, col, 2, .5);
+  rows.forEach(([a, b], i) => { text(a, 90, y + 34 + i * 12, PAL.g); text(b, 230, y + 34 + i * 12, PAL.w, 1, 1); });
+  if (G.newBest) text('New best!', W / 2, y + h - 25, PAL.y, 1, .5);
+  if (G.modeT > 1 && G.modeT % 1 < .7) text(G.mode === 'win' ? 'Click or space to replay' : 'Click or space to retry', W / 2, y + h - 13, PAL.c, 1, .5);
+}
+function drawTitle() {
+  shadowText('Nova Lance', W / 2, 40, PAL.y, 4, .5);
+  g.fillStyle = PAL.r; g.fillRect(42, 74, 236, 2);
+  drawShip(96 + Math.sin(G.modeT * 1.3) * 5, 100 + Math.sin(G.modeT * 2) * 4);
+  for (let i = 0; i < 3; i++) put(SPR.shot, 126 + (G.modeT * 90 + i * 34) % 90, 101 + Math.sin(G.modeT * 2) * 4);
+  put(Math.floor(G.modeT * 6) % 2 ? SPR.drone : SPR.drone2, 238, 100 + Math.sin(G.modeT * 3) * 6);
+  if (G.modeT % 1.1 < .75) shadowText('Click or press space', W / 2, 136, PAL.w, 1, .5);
+  text('Best ' + best, W / 2, 166, PAL.g, 1, .5);
+}
+function drawField() {
+  const p = G.p, tick = Math.floor(G.t * 8);
+  for (const f of G.foes) {
+    const hurt = f.hurt > 0;
+    if (f.type === 'turret') {
+      const oy = f.y + (f.up ? 2 : -2), a = Math.atan2(p.y - oy, p.x - f.x);
+      g.fillStyle = PAL.g; for (let i = 3; i < 11; i++) g.fillRect(Math.round(f.x + Math.cos(a) * i) - 1, Math.round(oy + Math.sin(a) * i) - 1, 2, 2);
+      put(f.up ? SPR.turretUp : SPR.turret, f.x, f.y + (f.up ? -.5 : .5), hurt);
+    } else put(f.type === 'drone' && tick % 2 ? SPR.drone2 : SPR[f.type], f.x, f.y, hurt);
+  }
+  const b = G.boss;
+  if (b) {
+    put(SPR.boss, b.x, b.y, b.hurt > 0 && b.dying);
+    const r = 7 + (tick % 4 < 2 ? 1 : 0), low = b.hp < b.max / 2;
+    disc(b.x - 11, b.y, r + 1, PAL.k); disc(b.x - 11, b.y, r, b.hurt > 0 ? '#fff' : low ? PAL.r : PAL.b);
+    disc(b.x - 11, b.y, r - 3, b.hurt > 0 ? '#fff' : low ? PAL.y : PAL.c); disc(b.x - 13, b.y - 2, 1, '#fff');
+    g.fillStyle = tick % 2 ? PAL.y : PAL.o; for (const s of [-12, 12]) g.fillRect(Math.round(b.x) + 43, Math.round(b.y) + s - 3, 5 + tick % 3 * 2, 6);
+  }
+  for (const d of G.drops) {
+    const x = Math.round(d.x), y = Math.round(d.y), c = d.kind === 'laser' ? PAL.c : PAL.y;
+    g.fillStyle = tick % 2 ? PAL.w : c; g.fillRect(x - 7, y - 6, 14, 12); g.fillRect(x - 6, y - 7, 12, 14);
+    g.fillStyle = PAL.k; g.fillRect(x - 5, y - 5, 10, 10); text(d.kind[0], x - 2, y - 3, c);
+  }
+  for (const s of G.shots) put(s.laser ? SPR.laser : SPR.shot, s.x, s.y);
+  if (!p.dead && G.lives > 0 && (p.inv <= 0 || G.mode === 'win' || Math.floor(p.inv * 12) % 2 === 0)) drawShip(p.x, p.y);
+  for (const s of G.ebul) put(s.o ? SPR.ebul2 : SPR.ebul, s.x, s.y);
+  for (const f of G.fx) {
+    const k = f.t / f.life, r = f.r * (.5 + k * .7);
+    if (k < .7) { disc(f.x, f.y, r, k < .25 ? '#fff' : PAL.o); disc(f.x, f.y, r * .65, k < .4 ? PAL.y : PAL.r); }
+    else { g.fillStyle = PAL.R; for (let i = 0; i < 8; i++) g.fillRect(f.x + Math.cos(i * .8) * r | 0, f.y + Math.sin(i * .8) * r | 0, 2, 2); }
+  }
+  for (const q of G.bits) { g.fillStyle = q.c; g.fillRect(q.x | 0, q.y | 0, q.t > .3 ? 2 : 1, q.t > .3 ? 2 : 1); }
+  if (G.ring > 0) { g.fillStyle = PAL.c; const r = (1 - G.ring) * 330; for (let i = 0; i < 160; i++) g.fillRect(p.x + Math.cos(i * .0393) * r | 0, p.y + Math.sin(i * .0393) * r | 0, 3, 3); }
+  for (const q of G.pops) text(q.s, q.x, q.y, q.c, 1, .5);
+  if (G.playing && mouse.on && !mouse.touch && !p.dead) {   // small aim cross where the ship is heading
+    const x = Math.round(mouse.x), y = Math.round(mouse.y); g.fillStyle = PAL.c;
+    if (Math.hypot(x - p.x, y - p.y) > 8) { g.fillRect(x - 3, y, 2, 1); g.fillRect(x + 2, y, 2, 1); g.fillRect(x, y - 3, 1, 2); g.fillRect(x, y + 2, 1, 2); }
+  }
+}
+function drawHud() {
+  g.fillStyle = '#04090c'; g.fillRect(0, 0, W, TOP);
+  text(String(G.score).padStart(6, '0'), 4, 3);
+  g.drawImage(SPR.life, 52, 3); text(G.lives, 64, 3);
+  g.drawImage(SPR.bombIcon, 82, 3); text(G.bombs, 92, 3, G.bombs ? PAL.w : PAL.r);
+  text('Spread', 112, 3, G.spread ? PAL.y : PAL.D); text('Laser', 154, 3, G.laser ? PAL.c : PAL.D);
+  const b = G.boss, w = 78;                          // boss health, or progress through the level
+  text(b ? 'Core' : 'Boss', 196, 3, b ? PAL.r : PAL.d);
+  g.fillStyle = PAL.D; g.fillRect(224, 4, w + 12, 5);
+  g.fillStyle = b ? PAL.r : PAL.e; g.fillRect(225, 5, (w + 10) * (b ? b.hp / b.max : clamp(G.t / BOSS_AT, 0, 1)), 3);
+}
+
+// ---------------------------------------------------------------- main loop: fixed steps, so speed is the same on any monitor
+let last = performance.now(), acc = 0;
+function frame(now) {
+  acc = Math.min(acc + (now - last) / 1000, .1); last = now;
+  if (paused) acc = 0;
+  while (acc >= DT) { step(); acc -= DT; }
+  if (G.playing && !paused) music();
+  draw(); requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.novaLance = { get state() { return G; }, step, draw, keys, mouse, newGame, bomb: () => { bombPressed = true; } };  // for testing in the console
+}
+</script>
+</body>
+</html>
